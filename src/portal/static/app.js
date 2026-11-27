@@ -294,7 +294,7 @@ function renderTabs(items, active, onPick, note) {
 
 // ---- Overview ----
 // ---- charts (inline SVG; colors validated for CVD on the white surface) ----
-const VIZ = { ok: "#008300", denied: "#eda100", error: "#e34948", series: "#2f6bff", track: "#dbe4f5" };
+const VIZ = { ok: "#008300", denied: "#eda100", error: "#e34948", series: "#2f6bff", track: "var(--line-strong)" };  // the track follows the theme
 const fmtDay = (iso) => { const [y, m, d] = iso.split("-"); return `${Number(m)}/${Number(d)}`; };
 const niceMax = (n) => { if (n <= 5) return 5; const p = Math.pow(10, Math.floor(Math.log10(n))); const u = n / p; return (u <= 1 ? 1 : u <= 2 ? 2 : u <= 5 ? 5 : 10) * p; };
 
@@ -358,7 +358,7 @@ function toolsByBackendChart(rows, W = 640) {
       return `<g class="bar" data-tip="${esc(tip)}">
         <rect x="0" y="${yy}" width="${W}" height="${rowH}" fill="transparent"></rect>
         <text x="${padL + labelW - 10}" y="${yy + rowH / 2 + 4}" text-anchor="end" class="lbl">${esc(r.backend.length > 24 ? r.backend.slice(0, 23) + "…" : r.backend)}</text>
-        <rect x="${padL + labelW}" y="${yy + 5}" width="${wt}" height="${rowH - 10}" fill="${VIZ.track}" rx="4"></rect>
+        <rect x="${padL + labelW}" y="${yy + 5}" width="${wt}" height="${rowH - 10}" style="fill:${VIZ.track}" rx="4"></rect>
         ${we > 0 ? `<rect x="${padL + labelW}" y="${yy + 5}" width="${Math.max(2, we)}" height="${rowH - 10}" fill="${VIZ.series}" rx="4"></rect><rect x="${padL + labelW}" y="${yy + 5}" width="${Math.min(4, we)}" height="${rowH - 10}" fill="${VIZ.series}"></rect>` : ""}
         <text x="${padL + labelW + wt + 8}" y="${yy + rowH / 2 + 4}" class="val">${r.enabled} / ${r.total}</text></g>`;
     }).join("")}</svg>`;
