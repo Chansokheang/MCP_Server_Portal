@@ -25,10 +25,12 @@ import httpx
 from . import policy_store
 
 LEEWAY = 60  # seconds before expiry at which a token counts as expired
-FIELDS = ("url", "body", "token_path", "expires_path", "ttl_minutes", "header", "scheme", "per_user")
+FIELDS = ("url", "body", "encoding", "token_path", "expires_path", "ttl_minutes", "header", "scheme", "per_user")
+ENCODINGS = ("json", "form")  # form: application/x-www-form-urlencoded, what an OAuth2 password login expects
 DEFAULTS = {
     "url": "",
     "body": '{"username": "{username}", "password": "{password}"}',
+    "encoding": "json",
     "token_path": "token",
     "expires_path": "",
     "ttl_minutes": 60,
@@ -68,6 +70,10 @@ def parse_config(body: dict, existing: dict | None = None) -> dict:
                 cfg[key] = max(1, min(24 * 60 * 30, int(value or DEFAULTS["ttl_minutes"])))
             except (TypeError, ValueError):
                 raise ValueError("ttl_minutes must be a number of minutes") from None
+        elif key == "encoding":
+            cfg[key] = str(value or "json").strip().lower()
+            if cfg[key] not in ENCODINGS:
+                raise ValueError(f"encoding must be one of {', '.join(ENCODINGS)}")
         else:
             cfg[key] = str(value or "").strip()
     if cfg.get("url") and not cfg["url"].startswith("http"):
@@ -113,11 +119,20 @@ async def sign_in(provider: dict, username: str, password: str) -> dict:
         raise LoginError("request body template is not valid JSON") from None
     try:
         async with http_client_factory(timeout=15.0) as client:
-            r = await client.post(cfg["url"], json=payload)
+            if cfg.get("encoding") == "form":
+                if not isinstance(payload, dict):
+                    raise LoginError("a form login needs the request body to be a JSON object of fields")
+                r = await client.post(cfg["url"], data={k: "" if v is None else str(v) for k, v in payload.items()})
+            else:
+                r = await client.post(cfg["url"], json=payload)
     except httpx.HTTPError as exc:
         raise LoginError(f"login endpoint unreachable: {str(exc)[:120]}") from None
     if r.status_code in (400, 401, 403):
         raise LoginError(f"login refused ({r.status_code}): wrong username or password?")
+    if r.status_code in (415, 422):
+        other = "JSON" if cfg.get("encoding") == "form" else "form fields"
+        raise LoginError(f"login endpoint answered {r.status_code}: it did not accept the request body as sent; "
+                         f"check the field names, or send the body as {other}")
     if r.status_code >= 400:
         raise LoginError(f"login endpoint answered {r.status_code}")
     try:

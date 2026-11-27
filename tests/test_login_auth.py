@@ -25,9 +25,20 @@ class LoginApi:
         self.logins = 0
         self.tokens: dict[str, str] = {}
         self.header, self.scheme = header, scheme
+        self.form = False
         self.app = Starlette(routes=[Route("/login", self.login, methods=["POST"]), Route("/whoami", self.whoami)])
 
     async def login(self, request: Request):
+        if self.form:  # an OAuth2 password login: form fields in, access_token out; JSON is refused
+            if "json" in request.headers.get("content-type", ""):
+                return JSONResponse({"detail": [{"msg": "Field required", "loc": ["body", "username"]}]}, status_code=422)
+            body = dict((await request.form()).items())
+            if self.users.get(body.get("username")) != body.get("password"):
+                return JSONResponse({"detail": "Incorrect username or password"}, status_code=401)
+            self.logins += 1
+            token = f"tok-{body['username']}-{self.logins}"
+            self.tokens[token] = body["username"]
+            return JSONResponse({"access_token": token, "token_type": "bearer", "expires_in": 3600})
         body = await request.json()
         if self.users.get(body.get("username")) != body.get("password"):
             return JSONResponse({"message": "bad credentials"}, status_code=401)
@@ -165,6 +176,58 @@ async def test_per_user_sign_in(admin, api, as_user):
     async with Client(gateway(api)) as c:
         with pytest.raises(ToolError, match="Account not connected"):
             await c.call_tool("login_api_whoami", {})
+
+
+async def test_login_that_takes_form_fields(admin, api, as_user):
+    """FastAPI's OAuth2PasswordRequestForm and its kin: the same fields, sent as a form."""
+    api.form = True
+    login = {"url": "http://api.test/login", "token_path": "access_token", "expires_path": "expires_in"}
+    r = await admin.post("/api/registry", json={"name": "Form API", "base_url": "http://api.test", "spec": SPEC, "auth_mode": "login",
+                                                "login": login, "login_username": "svc", "login_password": "svc-pw"})
+    assert r.status_code == 201 and r.json()["login"]["encoding"] == "json", r.text
+    pid = r.json()["id"]
+    assert (await admin.post(f"/api/registry/{pid}/publish")).status_code == 200
+    as_user("emp001")
+    gw = gateway(api)
+    async with Client(gw) as c:
+        with pytest.raises(ToolError, match="send the body as form fields"):
+            await c.call_tool("form_api_whoami", {})
+
+    r = await admin.patch(f"/api/registry/{pid}", json={"login": {"encoding": "form"}})
+    assert r.status_code == 200 and r.json()["login"]["encoding"] == "form", r.text
+    async with Client(gw) as c:
+        assert (await c.call_tool("form_api_whoami", {})).structured_content["user"] == "svc"
+    bad = await admin.patch(f"/api/registry/{pid}", json={"login": {"encoding": "xml"}})
+    assert bad.status_code == 400 and "encoding" in bad.json()["error"]
+
+
+async def test_backend_registered_again_under_the_same_id_is_mounted_anew(admin, api, as_user):
+    """Delete a backend, register it again with another spec: a running gateway serves the new one."""
+    first = {"openapi": "3.0.3", "info": {"title": "v1", "version": "1"},
+             "paths": {"/whoami": {"get": {"operationId": "who", "responses": {"200": {"description": "ok"}}}}}}
+    body = {"name": "Login API", "base_url": "http://api.test", "auth_mode": "login", "login": LOGIN,
+            "login_username": "svc", "login_password": "svc-pw"}
+    as_user("emp001")
+    gw = gateway(api)  # running before anything is registered, as in production
+
+    pid = (await admin.post("/api/registry", json={**body, "spec": first})).json()["id"]
+    await admin.post(f"/api/registry/{pid}/publish")
+    async with Client(gw) as c:
+        assert [t.name for t in await c.list_tools()] == ["login_api_who"]
+
+    assert (await admin.delete(f"/api/registry/{pid}")).status_code == 200
+    async with Client(gw) as c:
+        assert await c.list_tools() == []
+    again = await admin.post("/api/registry", json={**body, "spec": SPEC})
+    assert again.json()["id"] == pid
+    await admin.post(f"/api/registry/{pid}/publish")
+    async with Client(gw) as c:
+        assert [t.name for t in await c.list_tools()] == ["login_api_whoami"]
+        assert (await c.call_tool("login_api_whoami", {})).structured_content["user"] == "svc"
+
+    assert (await admin.post(f"/api/registry/{pid}/unpublish")).status_code == 200
+    async with Client(gw) as c:
+        assert await c.list_tools() == []
 
 
 async def test_custom_header_and_config_validation(admin, monkeypatch, as_user):

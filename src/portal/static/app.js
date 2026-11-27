@@ -116,8 +116,9 @@ const loginFields = (prefix, cfg = {}, sa = {}) => `
     <label class="field">Login URL <input name="login.url" value="${esc(cfg.url || "")}" placeholder="https://api.example.com/auth/login"></label>
     <label class="field">Token field in the response <input name="login.token_path" value="${esc(cfg.token_path || "token")}" placeholder="data.accessToken"><span class="muted small">Dot path into the JSON answer.</span></label>
   </div>
-  <label class="field">Request body <textarea name="login.body" rows="2" style="min-height:52px">${esc(cfg.body || '{"username": "{username}", "password": "{password}"}')}</textarea><span class="muted small">JSON sent to the login URL; {username} and {password} are filled in.</span></label>
+  <label class="field">Request body <textarea name="login.body" rows="2" style="min-height:52px">${esc(cfg.body || '{"username": "{username}", "password": "{password}"}')}</textarea><span class="muted small">The fields sent to the login URL, written as JSON; {username} and {password} are filled in.</span></label>
   <div class="form-2">
+    <label class="field">Body sent as <select name="login.encoding"><option value="json" ${cfg.encoding === "form" ? "" : "selected"}>JSON</option><option value="form" ${cfg.encoding === "form" ? "selected" : ""}>Form fields (OAuth2 password login)</option></select></label>
     <label class="field">Expiry field (optional) <input name="login.expires_path" value="${esc(cfg.expires_path || "")}" placeholder="expiresIn (seconds)"></label>
     <label class="field">Lifetime if no expiry field (minutes) <input name="login.ttl_minutes" type="number" min="1" value="${esc(cfg.ttl_minutes || 60)}"></label>
     <label class="field">Send the token in header <input name="login.header" value="${esc(cfg.header || "Authorization")}" placeholder="Authorization"></label>

@@ -75,7 +75,7 @@ const I18N = (() => {
     "Service bearer token the gateway will send": "게이트웨이가 보낼 서비스 베어러 토큰", "Service bearer token": "서비스 베어러 토큰",
     "Gateway address the API allows": "API가 허용하는 게이트웨이 주소", "OpenAPI spec (JSON)": "OpenAPI 스펙 (JSON)", "Authorization URL": "인가 URL",
     "Token URL": "토큰 URL", "Client secret": "클라이언트 시크릿", "Scopes": "스코프", "Resource (RFC 8707)": "리소스 (RFC 8707)",
-    "Request body": "요청 본문", "Token field in the response": "응답의 토큰 필드", "Expiry field (optional)": "만료 필드 (선택)",
+    "Request body": "요청 본문", "Body sent as": "본문 전송 형식", "Form fields (OAuth2 password login)": "폼 필드 (OAuth2 비밀번호 로그인)", "Token field in the response": "응답의 토큰 필드", "Expiry field (optional)": "만료 필드 (선택)",
     "Lifetime if no expiry field (minutes)": "만료 필드가 없을 때 유효 시간 (분)", "Send the token in header": "토큰을 보낼 헤더", "Scheme prefix": "스킴 접두어",
     "Whose credentials": "누구의 자격 증명", "Service account username": "서비스 계정 사용자 이름", "Service account password": "서비스 계정 비밀번호",
     "Bizplay user id": "Bizplay 사용자 ID", "Access groups": "접근 그룹", "Company (corpNo)": "회사 (사업자번호)", "Portal password": "포털 비밀번호",

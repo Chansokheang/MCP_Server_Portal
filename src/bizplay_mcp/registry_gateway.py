@@ -31,6 +31,8 @@ Run:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import hashlib
 import json
 from collections.abc import Sequence
 from typing import Any, Callable
@@ -59,26 +61,6 @@ async def _inject_user_token(request: httpx2.Request) -> None:
     token = oauth.upstream_token.get()
     if token:
         request.headers["Authorization"] = f"Bearer {token}"
-
-
-def _follow_base_url(provider: dict) -> Callable:
-    """httpx event hook: a base URL changed in the portal applies to the next call, not the next restart.
-
-    The client is built once, when the backend is mounted, around the address it had then.
-    """
-    pid, mounted = provider["id"], httpx2.URL(provider["base_url"])
-
-    async def on_request(request: httpx2.Request) -> None:
-        current = (policy_store.load()["providers"].get(pid) or {}).get("base_url") or ""
-        if not current or current.rstrip("/") == str(mounted).rstrip("/"):
-            return
-        target = httpx2.URL(current)
-        rest = request.url.raw_path[len(mounted.raw_path.rstrip(b"/")):]
-        request.url = request.url.copy_with(scheme=target.scheme, host=target.host, port=target.port,
-                                            raw_path=target.raw_path.rstrip(b"/") + rest)
-        request.headers["Host"] = target.netloc.decode("ascii")
-
-    return on_request
 
 
 def _login_hooks(provider: dict) -> dict:
@@ -460,7 +442,8 @@ class ProviderRegistry:
         self.transport_factory = transport_factory
         self.mcp_client_factory = mcp_client_factory
         self.prefixes: dict[str, str] = {}
-        self._loaded: set[str] = set()
+        # provider id -> (what it was mounted from, the mounted FastMCP provider, its HTTP client if any)
+        self._loaded: dict[str, tuple[str, Any, Any]] = {}
         self._stamp: tuple[float, int] | None = None
 
     def _changed(self) -> bool:
@@ -479,13 +462,38 @@ class ProviderRegistry:
             return
         state = policy_store.load()
         dirty = False
-        for provider in policy_store.published_registry_providers(state):
-            if provider["id"] in self._loaded:
+        published = {p["id"]: p for p in policy_store.published_registry_providers(state)}
+        for pid in [pid for pid in self._loaded if pid not in published]:
+            self._remove(pid)  # unpublished or deleted
+        for provider in published.values():
+            mounted = self._loaded.get(provider["id"])
+            if mounted and mounted[0] == self._mounted_from(provider, state):
                 continue
+            if mounted:
+                # Registered again under the same id, or its spec, address or credentials changed:
+                # the mount was built from the old ones and would keep serving them.
+                self._remove(provider["id"])
             dirty |= self._add(provider, state)
         if dirty:
             policy_store.save(state)
             self._changed()  # our own write is not a change worth reloading
+
+    def _mounted_from(self, provider: dict, state: dict) -> str:
+        """A fingerprint of everything a mount is built from; a different one means mount again."""
+        parts = [provider.get("created_at"), provider.get("kind"), provider.get("auth_mode"), provider.get("base_url"),
+                 self._upstream_headers(provider, state), provider.get("spec")]
+        return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _remove(self, pid: str) -> None:
+        _, mounted, client = self._loaded.pop(pid)
+        if mounted in self.gateway.providers:
+            self.gateway.providers.remove(mounted)
+        self.prefixes.pop(namespace_for(pid) + "_", None)
+        if client is not None:
+            try:
+                asyncio.get_running_loop().create_task(client.aclose())
+            except RuntimeError:
+                pass  # no loop yet (start-up): nothing was opened
 
     @staticmethod
     def _upstream_headers(provider: dict, state: dict) -> dict[str, str]:
@@ -500,6 +508,7 @@ class ProviderRegistry:
         ns = namespace_for(provider["id"])
         pid = provider["id"]
         changed = False
+        client = None
         if provider.get("kind") == "mcp":
             def call_headers() -> dict[str, str]:
                 # The user's token for the call in flight; for listing tool metadata,
@@ -517,9 +526,7 @@ class ProviderRegistry:
             if self.mcp_client_factory:
                 factory = lambda: self.mcp_client_factory(provider, call_headers())  # noqa: E731
             else:
-                # The address as stored now: it may have been changed in the portal since the mount.
-                factory = lambda: UpstreamProxyClient(specs.mcp_transport(  # noqa: E731
-                    (policy_store.load()["providers"].get(pid) or provider)["base_url"], call_headers()))
+                factory = lambda: UpstreamProxyClient(specs.mcp_transport(provider["base_url"], call_headers()))  # noqa: E731
 
             async def prepare() -> str | None:
                 fresh = policy_store.load()
@@ -534,12 +541,10 @@ class ProviderRegistry:
             # Older registrations stored raw operationIds; serve what FastMCP names.
             if specs.reconcile_tool_names(provider):
                 changed = True
-            hooks = _login_hooks(provider) if provider.get("auth_mode") == "login" else {"request": [_inject_user_token]}
-            hooks["request"] = [_follow_base_url(provider), *hooks["request"]]
             client = httpx2.AsyncClient(
                 base_url=provider["base_url"], headers=headers, timeout=30.0,
                 transport=self.transport_factory(provider) if self.transport_factory else None,
-                event_hooks=hooks,
+                event_hooks=_login_hooks(provider) if provider.get("auth_mode") == "login" else {"request": [_inject_user_token]},
             )
             # validate_output=False: real-world specs often drift from real responses
             # (e.g. Spring's "200 OK" status enum vs an actual "OK"). A strict output
@@ -549,7 +554,8 @@ class ProviderRegistry:
                 namespace=ns,
             )
         self.prefixes[ns + "_"] = provider["id"]
-        self._loaded.add(provider["id"])
+        # add_provider appends the (namespaced) provider: the last one is ours.
+        self._loaded[pid] = (self._mounted_from(provider, state), self.gateway.providers[-1], client)
         return changed
 
 
