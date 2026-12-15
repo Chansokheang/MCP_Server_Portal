@@ -743,17 +743,18 @@ function commandResult(p, token, via) {
       ...(token ? ["--header", `Authorization: Bearer ${token}`] : [])],
   }, null, 2);
   modal(`<h2><i class="ph ph-terminal-window"></i> Connect to ${esc(p.name)}</h2>
-    <p class="muted">${via.standalone ? `Its own MCP server at <span class="mono">${esc(url)}</span>, tool names without a prefix.` : `The shared gateway at <span class="mono">${esc(url)}</span>, tools named <span class="mono">${esc(via.prefix)}*</span>.`}
-    ${token ? `A token was issued for this command. It is shown once, so copy the command now. Revoke it any time on the Agent Tokens page.`
-            : `This gateway accepts anonymous callers, so no token is needed.`}</p>
+    <p class="muted">${L(`Ready to paste. Address: <span class="mono">${esc(url)}</span>`, `그대로 붙여 넣으면 됩니다. 주소: <span class="mono">${esc(url)}</span>`)}</p>
+    <p class="muted">${token
+      ? L("A token was issued for these commands and is already filled in. It is shown only once, so copy what you need now. You can revoke it on the Agent Tokens page.", "이 명령용 토큰이 발급되어 이미 채워져 있습니다. 한 번만 표시되므로 지금 필요한 것을 복사하세요. 에이전트 토큰 페이지에서 폐기할 수 있습니다.")
+      : L("This gateway does not ask callers to sign in, so no token is needed.", "이 게이트웨이는 로그인을 요구하지 않으므로 토큰이 필요 없습니다.")}</p>
     <h2 class="section-title" style="margin-top:14px">Claude Code, one line</h2>
     ${codeBlock("cc-code", `claude mcp add --transport http ${p.id} ${url}${hdr}`)}
     <h2 class="section-title" style="margin-top:16px">Claude Desktop, add under mcpServers</h2>
-    ${codeBlock("cc-desktop", desktop, "Needs Node.js. Restart Claude Desktop from the system tray afterwards.")}
+    ${codeBlock("cc-desktop", desktop, L("Needs Node.js. Open the file with Settings, Developer, Edit Config. Afterwards quit Claude Desktop from the system tray and open it again.", "Node.js가 필요합니다. 설정 → 개발자 → 설정 편집으로 파일을 엽니다. 저장한 뒤 시스템 트레이에서 Claude Desktop을 종료하고 다시 여세요."))}
     <h2 class="section-title" style="margin-top:16px">Check it from a terminal</h2>
-    ${codeBlock("cc-curl", `curl -s ${url} \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Content-Type: application/json"${token ? ` \\\n  -H "Authorization: Bearer ${token}"` : ""} \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`)}
+    ${codeBlock("cc-curl", `curl -s ${url} \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Content-Type: application/json"${token ? ` \\\n  -H "Authorization: Bearer ${token}"` : ""} \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'`, L('A reply that contains "serverInfo" means the address and sign-in are right.', '응답에 "serverInfo"가 있으면 주소와 로그인이 올바른 것입니다.'))}
     <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn solid" id="cc-done">Done</button></div>`);
-  $("#cc-done").onclick = () => { closeModal(); pages.provider(); };
+  $("#cc-done").onclick = closeModal;
 }
 
 async function commandDialog(p, via) {
@@ -1218,112 +1219,242 @@ function connectVia(p) {
     : { url: p.mcp_url, prefix: p.tool_prefix || "", standalone: false, label: "the shared gateway" };
 }
 
-/** Setup guides written for one registered API: its endpoint, prefix and a real tool of its own. */
+/** Text in the reader's language. The connect guides are whole sentences with markup in them, so they are
+ *  written in both languages here; the dictionary in i18n.js translates one plain text node at a time. */
+const L = (en, ko) => (I18N.lang === "ko" ? ko : en);
+
+/** Connect guides for one endpoint: its address, whether callers sign in, and how many tools to expect. */
 function clientGuides(p, tools, via) {
   const url = via.url;
-  const enabled = tools.filter((t) => t.enabled);
-  const sample = enabled.find((t) => t.kind === "read") || enabled[0];
-  const toolName = sample ? `${via.prefix}${sample.name}` : "a_tool_name";
-  const sampleArgs = sample && /\{corpNo\}/.test(sample.route || "") ? `{"corpNo": "1078836129"}` : "{}";
-  const port = portOf(url);
-  const localModule = p.has_spec || p.kind === "mcp" ? "bizplay_mcp.registry_gateway" : "bizplay_mcp.server";
-  const env = p.has_spec || p.kind === "mcp"
-    ? { BIZPLAY_USER_ID: "emp001", BIZPLAY_ROLE: "employee", BIZPLAY_COMPANY: "1078836129", FASTMCP_SHOW_SERVER_BANNER: "false" }
-    : { BIZPLAY_API_BASE_URL: "embedded", BIZPLAY_USER_ID: "emp001", FASTMCP_SHOW_SERVER_BANNER: "false" };
-  const desktopCfg = `"${p.id}": ` + JSON.stringify({
-    command: "uv",
-    args: ["--directory", SERVER.project_dir, "run", "--no-sync", "python", "-m", localModule],
-    env,
-  }, null, 2);
-  // With the agent-token requirement switched off there is no header to send.
+  const name = esc(p.name);
+  // With the agent-token requirement switched off there is nothing to sign in with.
   const needsToken = via.needsToken ?? (SERVER.require_agent_token !== false);
+  const isHttps = url.startsWith("https://");
   // mcp-remote refuses plain HTTP to anything but localhost without --allow-http.
   const plainHttpRemote = url.startsWith("http://") && !LOCAL_HOST.test(hostOf(url));
-  const remoteArgs = ["-y", "mcp-remote", url, "--transport", "http-only",
-    ...(plainHttpRemote ? ["--allow-http"] : []),
-    ...(needsToken ? ["--header", "Authorization: Bearer <YOUR_AGENT_TOKEN>"] : [])];
-  const remoteCfg = `"${p.id}": ` + JSON.stringify({ command: "npx", args: remoteArgs }, null, 2);
-  const headerArg = needsToken ? ` \\\n  --header "Authorization: Bearer <YOUR_AGENT_TOKEN>"` : "";
-  const endpointIsLocal = LOCAL_HOST.test(hostOf(url));
-  const what = via.standalone ? `this server` : `this gateway`;
+  const port = portOf(url);
+  const b = (en, ko) => `<strong class="ui">${L(en, ko ?? en)}</strong>`;
+  const note = (en, ko) => `<p class="muted small">${L(en, ko)}</p>`;
+  const kv = (rows) => `<dl class="kv fill">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+  const tokenButton = `<button class="btn small" data-token-command><i class="ph ph-key"></i> ${L("Make this with a token filled in", "토큰이 채워진 명령 만들기")}</button>`;
+  const tokenNote = needsToken
+    ? `<p class="muted small">${L("Replace &lt;YOUR_AGENT_TOKEN&gt; with an agent token. The token decides whose data the tools return.", "&lt;YOUR_AGENT_TOKEN&gt; 자리에 에이전트 토큰을 넣으세요. 토큰이 누구의 데이터를 돌려줄지 결정합니다.")}</p>${tokenButton}`
+    : "";
+
+  const copyStep = (id) => ({
+    t: L("Copy the address", "주소 복사하기"),
+    b: codeBlock(id, url, L("Use it exactly as shown, including the part after the host name.", "호스트 이름 뒤의 경로까지 그대로 사용하세요.")),
+  });
+  const tryStep = (where) => ({
+    t: L("Check that it works", "잘 되는지 확인하기"),
+    b: `<p>${where || ""}${L("Ask:", "이렇게 물어보세요:")} <span class="say">${L(`What tools do you have from ${name}?`, `${name}에서 쓸 수 있는 도구를 알려줘`)}</span></p>
+        <p>${L("The answer should name some of the tools listed at the bottom of this page.", "이 페이지 아래에 있는 도구 중 일부를 답하면 연결된 것입니다.")}</p>`,
+  });
+  const signInStep = {
+    t: L("Sign in when the portal's page opens", "포털 로그인 창이 열리면 로그인하기"),
+    b: `<p>${L("Use your employee email and password. The admin account cannot be used here.", "직원 이메일과 비밀번호를 사용하세요. 관리자 계정은 여기서 쓸 수 없습니다.")}</p>
+        ${note("From then on the app acts as you: calls are recorded under your name, and the access is listed on the Agent Tokens page, where you can revoke it.",
+               "이후 앱은 본인 자격으로 동작합니다. 호출은 본인 이름으로 기록되고, 이 접근 권한은 에이전트 토큰 페이지에 표시되며 거기서 폐기할 수 있습니다.")}`,
+  };
+  // Claude and ChatGPT run in the cloud: they need an address the internet can reach over HTTPS.
+  const httpsFirst = isHttps ? [] : [{
+    t: L("First give this gateway an https:// address", "먼저 이 게이트웨이에 https:// 주소 만들기"),
+    b: `<p>${L("Claude and ChatGPT only accept addresses that start with https://, and this one does not. For a demo, a Cloudflare quick tunnel on the server is the fastest way:",
+              "Claude와 ChatGPT는 https://로 시작하는 주소만 받는데, 이 주소는 그렇지 않습니다. 데모용으로는 서버에서 Cloudflare 퀵 터널을 여는 것이 가장 빠릅니다:")}</p>
+        ${codeBlock("g-tunnel-" + port, `docker run -d --restart unless-stopped --name mcp-tunnel --network host \\\n  cloudflare/cloudflared:latest tunnel --no-autoupdate --url http://localhost:${port}\n\ndocker logs mcp-tunnel 2>&1 | grep -o 'https://[a-z0-9-]*\\.trycloudflare\\.com'`)}
+        ${note("Put the printed address plus /mcp in Public MCP address on the Security page; this page then shows the new address. A quick tunnel's address changes on every restart. For a fixed one, put nginx with a certificate in front of this port.",
+               "출력된 주소에 /mcp를 붙여 보안 페이지의 공개 MCP 주소에 입력하면 이 페이지에 새 주소가 표시됩니다. 퀵 터널 주소는 재시작할 때마다 바뀝니다. 고정 주소가 필요하면 인증서를 갖춘 nginx를 이 포트 앞에 두세요.")}`,
+  }];
+
+  const desktopEntry = {
+    command: "npx",
+    args: ["-y", "mcp-remote", url, "--transport", "http-only",
+      ...(plainHttpRemote ? ["--allow-http"] : []),
+      ...(needsToken ? ["--header", "Authorization: Bearer <YOUR_AGENT_TOKEN>"] : [])],
+  };
+  const desktopFile = JSON.stringify({ mcpServers: { [p.id]: desktopEntry } }, null, 2);
+  const codeAdd = `claude mcp add --transport http ${p.id} ${url}${needsToken ? ` \\\n  --header "Authorization: Bearer <YOUR_AGENT_TOKEN>"` : ""}`;
+  const curl = `curl -s ${url} \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Content-Type: application/json"${needsToken ? ` \\\n  -H "Authorization: Bearer <YOUR_AGENT_TOKEN>"` : ""} \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'`;
+  const python = `import asyncio\nfrom fastmcp import Client\n\nasync def main():\n    async with Client("${url}"${needsToken ? `, auth="<YOUR_AGENT_TOKEN>"` : ""}) as client:\n        for tool in await client.list_tools():\n            print(tool.name)\n\nasyncio.run(main())`;
 
   return {
-    "claude-desktop": {
-      label: "Claude Desktop", icon: "desktop", ready: true,
-      lead: `Claude Desktop runs on your own machine, so it either connects to ${what} over the network or starts its own copy locally. Pick one of the two entries below.`,
+    "claude": {
+      label: "Claude", icon: "chat-circle-dots",
+      lead: L("For claude.ai in a browser and the Claude desktop and mobile apps. Add it once and it is there in all of them.",
+              "브라우저의 claude.ai와 Claude 데스크톱·모바일 앱에 해당합니다. 한 번 추가하면 모두에서 쓸 수 있습니다."),
       steps: [
-        { t: "Open the config file", b: `<p>Windows: <span class="mono">%APPDATA%\\Claude\\claude_desktop_config.json</span><br>macOS: <span class="mono">~/Library/Application Support/Claude/claude_desktop_config.json</span></p>` },
-        { t: `Option A, connect to ${what}${endpointIsLocal ? "" : " (recommended)"}`,
-          b: codeBlock("g-remote", remoteCfg, endpointIsLocal
-            ? "This endpoint is 127.0.0.1, so it only works if Claude Desktop runs on the same machine as the gateway. Use Edit connection to set the address other machines can reach."
-            : "Needs Node.js. Issue a token on the Agent Tokens page and paste it in place of the placeholder.") },
-        { t: "Option B, run a local copy instead",
-          b: codeBlock("g-desktop", desktopCfg, `Replace the directory with the path to the project on the machine running Claude Desktop. This value is where the portal's own server keeps it. No agent token is needed, because identity comes from the config.${via.standalone ? " A local copy serves every published backend with prefixed names, since only the HTTP endpoint is per provider." : ""}`) },
-        { t: "Quit Claude Desktop from the system tray, then reopen", b: `<p>Closing the window is not enough. The tools appear in the tools menu of a new chat.</p>` },
-        { t: "Try it", b: `<p>Ask for something this API covers, for example a call to <span class="mono">${esc(toolName)}</span>.</p>` },
+        ...httpsFirst,
+        copyStep("g-url-claude"),
+        { t: L("Open Settings, then Connectors", "설정에서 커넥터 열기"),
+          b: `<p>${L(`In Claude, click your name in the bottom-left corner, then ${b("Settings")}, then ${b("Connectors")}. Click ${b("Add custom connector")}.`,
+                    `Claude 왼쪽 아래의 내 이름을 누른 뒤 ${b("", "설정(Settings)")} → ${b("", "커넥터(Connectors)")}로 이동해 ${b("", "커스텀 커넥터 추가(Add custom connector)")}를 누릅니다.`)}</p>
+              ${note("On a Team or Enterprise plan an owner adds it first, under Organization settings, Connectors.",
+                     "Team·Enterprise 요금제에서는 소유자가 먼저 조직 설정의 커넥터에서 추가해야 합니다.")}` },
+        { t: L("Fill in two fields and click Add", "두 칸을 채우고 추가 누르기"),
+          b: `${kv([[L("Name", "이름"), `${name} <span class="muted">${L("(any name works)", "(아무 이름이나 가능)")}</span>`],
+                    [L("Remote MCP server URL", "원격 MCP 서버 URL"), L("the address from the step above", "위 단계에서 복사한 주소")]])}
+              <p>${L("Leave Advanced settings (OAuth Client ID and Secret) empty.", "고급 설정(OAuth Client ID, Secret)은 비워 두세요.")}
+              ${needsToken
+                ? L(`Then click ${b("Connect")} next to the new connector.`, `그다음 새 커넥터 옆의 ${b("", "연결(Connect)")}을 누릅니다.`)
+                : L(`Claude shows ${b("No sign-in")} for this connector. That is correct: this gateway does not ask callers to sign in.`,
+                    `Claude가 이 커넥터에 ${b("", "로그인 없음(No sign-in)")}이라고 표시합니다. 이 게이트웨이는 로그인을 요구하지 않으므로 정상입니다.`)}</p>` },
+        ...(needsToken ? [signInStep] : []),
+        { t: L("Switch it on in a chat", "채팅에서 켜기"),
+          b: `<p>${L(`Start a new chat. Click the ${b("+")} button under the message box, open ${b("Connectors")}, and switch on ${name}.`,
+                    `새 채팅을 시작합니다. 입력창 아래의 ${b("+")} 버튼을 누르고 ${b("", "커넥터(Connectors)")}를 열어 ${name}을(를) 켭니다.`)}</p>` },
+        tryStep(),
+      ],
+    },
+    "chatgpt": {
+      label: "ChatGPT", icon: "globe",
+      lead: L("Custom connectors in ChatGPT need a paid plan and Developer mode.", "ChatGPT의 커스텀 커넥터는 유료 요금제와 개발자 모드가 필요합니다."),
+      steps: [
+        ...httpsFirst,
+        copyStep("g-url-chatgpt"),
+        { t: L("Turn on Developer mode", "개발자 모드 켜기"),
+          b: `<p>${L(`In ChatGPT open ${b("Settings")}, then ${b("Apps &amp; Connectors")}. Under ${b("Advanced settings")}, switch on ${b("Developer mode")}.`,
+                    `ChatGPT에서 ${b("", "설정(Settings)")} → ${b("", "앱 및 커넥터(Apps &amp; Connectors)")}로 이동합니다. ${b("", "고급 설정(Advanced settings)")}에서 ${b("", "개발자 모드(Developer mode)")}를 켭니다.`)}</p>
+              ${note("On a Business or Enterprise workspace an admin has to allow custom connectors first.", "Business·Enterprise 워크스페이스에서는 관리자가 먼저 커스텀 커넥터를 허용해야 합니다.")}` },
+        { t: L("Create the connector", "커넥터 만들기"),
+          b: `<p>${L(`Back in ${b("Apps &amp; Connectors")}, click ${b("Create")} and fill in:`, `${b("", "앱 및 커넥터")}로 돌아가 ${b("", "만들기(Create)")}를 누르고 다음을 입력합니다:`)}</p>
+              ${kv([[L("Name", "이름"), name],
+                    [L("MCP server URL", "MCP 서버 URL"), L("the address from the first step", "첫 단계에서 복사한 주소")],
+                    [L("Authentication", "인증"), needsToken ? "OAuth" : L("No authentication", "인증 없음(No authentication)")]])}
+              <p>${L(`Tick ${b("I trust this application")} and click ${b("Create")}.`, `${b("", "이 애플리케이션을 신뢰합니다(I trust this application)")}에 체크하고 ${b("", "만들기(Create)")}를 누릅니다.`)}</p>` },
+        ...(needsToken ? [signInStep] : []),
+        { t: L("Pick it in a chat", "채팅에서 선택하기"),
+          b: `<p>${L(`In a new chat click ${b("+")}, then ${b("More")}, and choose ${name}.`, `새 채팅에서 ${b("+")} → ${b("", "더 보기(More)")}를 누르고 ${name}을(를) 선택합니다.`)}</p>
+              ${note("ChatGPT renames these menus from time to time. If a name differs, look for Connectors or Apps in Settings.", "ChatGPT는 메뉴 이름을 가끔 바꿉니다. 이름이 다르면 설정에서 Connectors 또는 Apps를 찾아보세요.")}` },
+        tryStep(),
+      ],
+    },
+    "claude-desktop": {
+      label: L("Claude Desktop config file", "Claude Desktop 설정 파일"), icon: "desktop",
+      lead: L("Only needed when your Claude plan has no custom connectors. Otherwise follow the Claude tab: the desktop app has the same Settings, Connectors screen.",
+              "사용 중인 Claude 요금제에 커스텀 커넥터가 없을 때만 필요합니다. 그렇지 않으면 Claude 탭을 따르세요. 데스크톱 앱에도 같은 설정 → 커넥터 화면이 있습니다."),
+      steps: [
+        { t: L("Install Node.js if it is not installed", "Node.js가 없으면 설치하기"),
+          b: `<p>${L(`The entry below starts a small helper program with npx, which comes with Node.js: <a href="https://nodejs.org" target="_blank" rel="noopener">nodejs.org</a>`,
+                    `아래 설정은 Node.js에 포함된 npx로 작은 도우미 프로그램을 실행합니다: <a href="https://nodejs.org" target="_blank" rel="noopener">nodejs.org</a>`)}</p>` },
+        { t: L("Open the config file", "설정 파일 열기"),
+          b: `<p>${L(`In Claude Desktop: ${b("Settings")}, then ${b("Developer")}, then ${b("Edit Config")}. It opens this file:`,
+                    `Claude Desktop에서 ${b("", "설정(Settings)")} → ${b("", "개발자(Developer)")} → ${b("", "설정 편집(Edit Config)")}을 누르면 다음 파일이 열립니다:`)}</p>
+              ${kv([["Windows", "%APPDATA%\\Claude\\claude_desktop_config.json"], ["macOS", "~/Library/Application Support/Claude/claude_desktop_config.json"]])}` },
+        { t: L("Paste this and save", "아래 내용을 붙여 넣고 저장하기"),
+          b: `${codeBlock("g-desktop", desktopFile, L(`If the file already has an "mcpServers" block, add only the "${esc(p.id)}" entry inside it, after a comma.`,
+                                                    `파일에 이미 "mcpServers" 블록이 있으면 그 안에 쉼표 뒤로 "${esc(p.id)}" 항목만 추가하세요.`))}${tokenNote}` },
+        { t: L("Quit Claude Desktop completely, then open it again", "Claude Desktop을 완전히 종료한 뒤 다시 열기"),
+          b: `<p>${L("Windows: right-click the Claude icon in the system tray and choose Quit. macOS: Claude menu, Quit. Closing the window is not enough.",
+                    "Windows: 시스템 트레이의 Claude 아이콘을 오른쪽 클릭해 종료(Quit)를 선택합니다. macOS: Claude 메뉴 → 종료. 창만 닫아서는 적용되지 않습니다.")}</p>` },
+        tryStep(),
       ],
     },
     "claude-code": {
-      label: "Claude Code", icon: "terminal-window", ready: true,
-      lead: needsToken
-        ? `Claude Code calls this API over HTTP at ${url} and sends an agent token as a header. Use Connect command above to get a line with the token already in it.`
-        : `${what[0].toUpperCase() + what.slice(1)} accepts anonymous callers, so one line with no token connects Claude Code to ${url}.`,
+      label: "Claude Code", icon: "terminal-window",
+      lead: L("One command in a terminal.", "터미널에서 명령 하나면 됩니다."),
       steps: [
-        { t: "Add the server", b: codeBlock("g-code-1", `claude mcp add --transport http ${p.id} ${url}${headerArg}`,
-          needsToken ? "The token is shown once, when issued. Its user, role and company decide what this API returns."
-                     : "No credential is required because the agent-token requirement is switched off on the Security page.") },
-        { t: "Check it connected", b: codeBlock("g-code-2", `claude mcp list`) },
-        { t: "Remove it later", b: codeBlock("g-code-3", `claude mcp remove ${p.id}`) },
+        { t: L("Run this in a terminal", "터미널에서 실행하기"), b: codeBlock("g-code-1", codeAdd) + tokenNote },
+        { t: L("Check that it connected", "연결되었는지 확인하기"),
+          b: codeBlock("g-code-2", "claude mcp list", L(`The line for ${esc(p.id)} should say Connected. Inside Claude Code, type /mcp to see its tools.`,
+                                                       `${esc(p.id)} 줄에 Connected가 표시되어야 합니다. Claude Code 안에서 /mcp를 입력하면 도구를 볼 수 있습니다.`)) },
+        { t: L("To remove it later", "나중에 제거하려면"), b: codeBlock("g-code-3", `claude mcp remove ${p.id}`) },
       ],
     },
-    "any-mcp": {
-      label: "Any MCP client", icon: "plugs-connected", ready: true,
-      lead: `Any client that speaks MCP over HTTP can use this API. It needs the endpoint and an Authorization header.`,
+    "other": {
+      label: L("Other apps", "다른 앱"), icon: "plugs-connected",
+      lead: L("Any app or agent framework that supports remote MCP servers can use the same address.", "원격 MCP 서버를 지원하는 앱이나 에이전트 프레임워크라면 같은 주소를 쓸 수 있습니다."),
       steps: [
-        { t: "Connection details", b: `<dl class="kv"><dt>Endpoint</dt><dd>${esc(url)}</dd><dt>Transport</dt><dd>streamable HTTP</dd><dt>Header</dt><dd>Authorization: Bearer &lt;token&gt;</dd><dt>Tool names</dt><dd>${esc(via.prefix ? via.prefix + "*" : "no prefix")}</dd></dl>` },
-        { t: "Python, with the FastMCP client", b: codeBlock("g-py", `from fastmcp import Client\nfrom fastmcp.client.transports import StreamableHttpTransport\n\nclient = Client(StreamableHttpTransport(\n    "${url}", auth="<YOUR_AGENT_TOKEN>"))\n\nasync with client as c:\n    tools = await c.list_tools()\n    result = await c.call_tool("${toolName}", ${sampleArgs})`) },
-        { t: "Raw HTTP, to check the token", b: codeBlock("g-curl", `curl -s ${url} \\\n  -H "Authorization: Bearer <YOUR_AGENT_TOKEN>" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize",\n       "params":{"protocolVersion":"2025-06-18","capabilities":{},\n                 "clientInfo":{"name":"curl","version":"0"}}}'`, "Without the header this returns 401. That is the gateway refusing an unauthenticated agent.") },
-      ],
-    },
-    "chatgpt": (() => {
-      const isHttps = url.startsWith("https://");
-      const ready = isHttps;
-      const addSteps = [
-        { t: "Copy this endpoint", b: codeBlock("g-url", url, via.standalone ? `This exact URL. It serves only ${esc(p.name)}, so the connector shows this one product, the way a vendor's own MCP app does.` : "This exact URL, including the /mcp path. The root path serves nothing and shows Not found.") },
-        { t: "Add it in claude.ai", b: `<p>Settings, then Connectors, then Add custom connector. Paste the URL, give it a name, and click Add. It appears in the chat's tool menu.</p>` },
-        { t: "Add it in ChatGPT", b: `<p>Settings, then Connectors, then Add. Paste the same URL. Requires a plan that allows custom connectors.</p>` },
-        { t: "Ask for something", b: `<p class="mono">List the corporations I can see.</p><p class="mono">What classification rules does my company have?</p>` },
-      ];
-      if (ready) {
-        return { label: "ChatGPT and Claude.ai", icon: "globe", ready: true,
-          lead: needsToken
-            ? `This endpoint is public HTTPS and asks callers to sign in. Both products discover the gateway's own OAuth sign-in on their own: paste the URL, sign in with your employee account when the portal's page opens, and every call is made as you.`
-            : `This endpoint is public HTTPS and needs no sign-in, so both products can connect to it directly.`,
-          steps: needsToken ? [addSteps[0], { t: "Sign in when asked", b: `<p>Right after you add the connector, the portal's sign-in page opens. Use your employee email and password (members only, not the admin account). The connector then holds a token bound to you, renewed automatically and listed on the Agent Tokens page, where it can be revoked.</p>` }, ...addSteps.slice(1)] : addSteps };
-      }
-      return {
-        label: "ChatGPT and Claude.ai", icon: "globe", ready: false,
-        lead: `These products refuse plain HTTP. Give the gateway an HTTPS address first, then add it the same way.`,
-        steps: [
-          ...(isHttps ? [] : [{ t: "Put HTTPS in front of it", b:
-            `<p>Quickest for a demo, a Cloudflare quick tunnel on the server:</p>
-             ${codeBlock("g-tunnel", `docker run -d --restart unless-stopped --name mcp-tunnel --network host \\\n  cloudflare/cloudflared:latest tunnel --no-autoupdate --url http://localhost:${port}\n\ndocker logs mcp-tunnel 2>&1 | grep -o 'https://[a-z0-9-]*\\.trycloudflare\\.com'`,
-             "The printed address plus /mcp is the connector URL. It changes every restart and is open to anyone who has it. For a stable URL, terminate TLS with nginx and proxy to this port, with proxy_buffering off.")}
-             <p class="muted small" style="margin-top:8px">Then set that address here with Edit connection, so these instructions and any new tokens use it.</p>` }]),
-          ...addSteps,
-        ],
-      };
-    })(),
-    "enterprise": {
-      label: "Copilot Studio and Agentforce", icon: "buildings", ready: false,
-      lead: `Both support remote MCP servers and use the same public HTTPS address and the gateway's own OAuth sign-in as the cloud chat products.`,
-      steps: [
-        { t: "Microsoft Copilot Studio", b: `<p>Add the gateway as a custom connector, point it at ${esc(url)} on its public address, then enable it as a tool for the agent.</p>` },
-        { t: "Salesforce Agentforce", b: `<p>Register the endpoint in the Agentforce MCP registry, then grant the agent access to the tools you enabled for this API.</p>` },
-        { t: "What to prepare", b: `<p>A hosted gateway with a certificate, OAuth mapped to the customer's identity provider, and an agent token policy per company. The Security page tracks what is still open.</p>` },
+        { t: L("What to enter", "입력할 값"),
+          b: kv([[L("Address", "주소"), esc(url)],
+                 [L("Type", "유형"), L("Remote MCP server (Streamable HTTP)", "원격 MCP 서버 (Streamable HTTP)")],
+                 [L("Sign-in", "로그인"), needsToken
+                   ? L("the portal's own sign-in page (OAuth, found automatically), or the header Authorization: Bearer &lt;agent token&gt;", "포털 자체 로그인 페이지(OAuth, 자동으로 찾음) 또는 Authorization: Bearer &lt;에이전트 토큰&gt; 헤더")
+                   : L("none", "없음")],
+                 [L("Tool names", "도구 이름"), via.standalone ? L("as the backend defines them", "백엔드가 정의한 그대로") : L(`start with the backend's id${tools[0] ? `, for example ${esc(tools[0].name)}` : ""}`, `백엔드 id로 시작합니다${tools[0] ? `. 예: ${esc(tools[0].name)}` : ""}`)]]) },
+        { t: L("Check it from a terminal", "터미널에서 확인하기"),
+          b: codeBlock("g-curl", curl, L(`A reply that contains "serverInfo" means the address ${needsToken ? "and the token are" : "is"} right.`,
+                                        `응답에 "serverInfo"가 있으면 주소${needsToken ? "와 토큰이" : "가"} 올바른 것입니다.`)) + tokenNote },
+        { t: L("Python", "Python"), b: codeBlock("g-py", python, L("Prints the name of every tool. Needs: pip install fastmcp", "모든 도구 이름을 출력합니다. 필요: pip install fastmcp")) },
+        { t: "Microsoft Copilot Studio",
+          b: `<p>${L("In your agent, add a tool of type Model Context Protocol and paste the address as the server URL.", "에이전트에서 Model Context Protocol 유형의 도구를 추가하고 서버 URL에 주소를 붙여 넣습니다.")}</p>` },
+        { t: "Salesforce Agentforce",
+          b: `<p>${L("Register the address as an MCP server in Agentforce, then allow your agent to use its tools.", "Agentforce에 이 주소를 MCP 서버로 등록한 뒤 에이전트가 그 도구를 쓰도록 허용합니다.")}</p>` },
       ],
     },
   };
+}
+
+/** Ask an endpoint for its tool list the way an AI app does, from this browser. Read-only. */
+async function probeEndpoint(url, ms = 30000) {
+  // The gateway is served by this same portal process, so the path on this origin is the same endpoint.
+  const target = location.origin + (() => { try { return new URL(url).pathname; } catch { return "/mcp"; } })();
+  const started = performance.now();
+  const seconds = () => (performance.now() - started) / 1000;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  const post = (body, sid) => fetch(target, { method: "POST", signal: ctl.signal, body: JSON.stringify(body),
+    headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", ...(sid ? { "Mcp-Session-Id": sid } : {}) } });
+  const read = async (r) => {
+    const text = await r.text();
+    if (!(r.headers.get("content-type") || "").includes("event-stream")) return text ? JSON.parse(text) : null;
+    const data = text.split(/\r?\n/).filter((l) => l.startsWith("data:"));
+    return data.length ? JSON.parse(data[data.length - 1].slice(5)) : null;
+  };
+  try {
+    const init = await post({ jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "Bizplay portal check", version: "1" } } });
+    if (init.status === 401 || init.status === 403) return { state: "auth", status: init.status };
+    if (!init.ok) return { state: "error", detail: `HTTP ${init.status}` };
+    await read(init);
+    const sid = init.headers.get("mcp-session-id");
+    await post({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+    const listed = await read(await post({ jsonrpc: "2.0", id: 2, method: "tools/list" }, sid));
+    if (sid) fetch(target, { method: "DELETE", headers: { "Mcp-Session-Id": sid } }).catch(() => {});
+    if (!listed || listed.error) return { state: "error", detail: (listed && listed.error && listed.error.message) || "empty reply" };
+    return { state: "ok", names: (listed.result.tools || []).map((t) => t.name), seconds: seconds() };
+  } catch (err) {
+    return ctl.signal.aborted ? { state: "timeout", seconds: seconds() } : { state: "error", detail: err.message };
+  } finally { clearTimeout(timer); }
+}
+
+/** One line under the address: is this endpoint answering right now, and with how many tools? */
+async function showEndpointCheck(ep, tools) {
+  const el = $("#ep-check");
+  if (!el) return;
+  const paint = (kind, html, again = true) => {
+    el.className = `ep-check ${kind}`;
+    el.innerHTML = `<span class="dot"></span><div>${html}</div>${again ? `<button class="btn small" id="ep-check-again"><i class="ph ph-arrow-clockwise"></i> ${L("Check again", "다시 확인")}</button>` : ""}`;
+    if (again) $("#ep-check-again").onclick = () => showEndpointCheck(ep, tools);
+  };
+  paint("", L("Checking that this gateway answers…", "게이트웨이가 응답하는지 확인하는 중…"), false);
+  const r = await probeEndpoint(ep.url);
+  if (!document.body.contains(el)) return;  // the reader moved to another page meanwhile
+  const s = r.seconds != null ? r.seconds.toFixed(r.seconds < 10 ? 1 : 0) : "";
+  if (r.state === "timeout") {
+    return paint("bad", `<strong>${L("No answer within 30 seconds.", "30초 안에 응답이 없습니다.")}</strong> ${L("An AI app connecting now would show no tools. Usually a backend behind this gateway is not answering: use Test connection on each backend below, and look at the portal's log on the server.",
+      "지금 AI 앱을 연결하면 도구가 표시되지 않습니다. 대개 이 게이트웨이 뒤의 백엔드가 응답하지 않는 경우입니다. 아래 각 백엔드에서 연결 테스트를 실행하고 서버의 포털 로그를 확인하세요.")}`);
+  }
+  if (r.state === "auth") return paint("", L("The gateway asked for sign-in, so it can only be tested from an AI app.", "게이트웨이가 로그인을 요구하므로 AI 앱에서만 테스트할 수 있습니다."));
+  if (r.state === "error") {
+    return paint("bad", `<strong>${L("The check failed.", "확인에 실패했습니다.")}</strong> ${esc(r.detail || "")}`);
+  }
+  // Backends whose tools are all missing from the list an app would get.
+  const silent = ep.backends.filter((p) => p.status === "published").map((p) => {
+    const mine = tools.filter((t) => t.backend_id === p.id).length;
+    const prefix = ep.prefixed ? (p.tool_prefix || "") : "";
+    return { p, mine, listed: r.names.filter((n) => n.startsWith(prefix)).length };
+  }).filter((x) => x.mine && !x.listed);
+  const missing = silent.length ? `<ul>${silent.map((x) => `<li><a href="#provider?p=${encodeURIComponent(x.p.id)}">${esc(x.p.name)}</a>: ${L(`none of its ${x.mine} enabled tools are listed right now. Open it and use Test connection.`, `활성화된 도구 ${x.mine}개가 지금 하나도 표시되지 않습니다. 열어서 연결 테스트를 실행하세요.`)}</li>`).join("")}</ul>` : "";
+  if (r.seconds > 8) {
+    return paint("warn", `<strong>${L(`It answered with ${r.names.length} tools, but took ${s} seconds.`, `도구 ${r.names.length}개로 응답했지만 ${s}초가 걸렸습니다.`)}</strong> ${L("AI apps usually stop waiting sooner and then show no tools. A backend behind this gateway is slow or cannot be reached.",
+      "AI 앱은 보통 그보다 먼저 기다리기를 멈추고 도구를 표시하지 않습니다. 이 게이트웨이 뒤의 백엔드가 느리거나 연결되지 않습니다.")}${missing}`);
+  }
+  if (!r.names.length || silent.length) {
+    return paint("warn", `<strong>${r.names.length
+      ? L(`Answering with ${r.names.length} tools, but a backend is missing from the list.`, `도구 ${r.names.length}개로 응답 중이지만 목록에서 빠진 백엔드가 있습니다.`)
+      : L("Answering, but it lists no tools.", "응답은 하지만 도구가 하나도 표시되지 않습니다.")}</strong>${missing}`);
+  }
+  paint("ok", `<strong>${L(`Answering now: ${r.names.length} tools in ${s} s.`, `지금 응답 중: 도구 ${r.names.length}개, ${s}초`)}</strong> ${L("This is the list an AI app gets when it connects.", "AI 앱이 연결할 때 받는 목록입니다.")}`);
 }
 
 /** Link one user's account on an OAuth backend: the auth server opens in a new tab and sends the user back here. */
@@ -1428,7 +1559,7 @@ function connectionsCard(p, conns) {
       </div>
       <p class="card-desc" style="-webkit-line-clamp:4">This backend wants each user's own token from its auth server. The AI client never sees that server: a user links their account here once, the gateway keeps the refresh token and attaches the right access token to that user's calls. A caller without a linked account gets a message telling them to connect it.</p>
       ${conns.length ? `<div class="table-wrap"><table><tr><th>User</th><th>Linked</th><th>Token expires</th><th>Scope</th><th></th></tr>
-        ${conns.map((c) => `<tr><td class="nowrap"><strong>${esc(c.user_name || c.user_id)}</strong><div class="sub mono">${esc(c.user_id)}</div></td><td class="small">${esc(fmtTs(c.connected_at))}</td><td class="small">${c.refresh_error ? `<span class="chip red" title="${esc(c.refresh_error)}">needs a new sign-in</span>` : c.expires_at ? esc(fmtTs(c.expires_at)) + (c.can_refresh ? " (auto-refresh)" : "") : "never"}</td><td class="small mono">${esc(c.scope || "")}</td><td><button class="btn small danger" data-disconnect="${esc(c.user_id)}"><i class="ph ph-link-break"></i> Disconnect</button></td></tr>`).join("")}
+        ${conns.map((c) => `<tr><td class="nowrap"><strong>${esc(c.user_name || c.user_id)}</strong><div class="sub mono">${esc(c.user_id)}</div></td><td class="small">${esc(fmtTs(c.connected_at))}</td><td class="small">${c.refresh_error ? `<span class="chip red" title="${esc(c.refresh_error)}">needs a new sign-in</span>` : c.refresh_failed ? `<span class="chip amber" title="${esc(c.refresh_failed)}">cannot renew</span><div class="sub">since ${esc(fmtTs(c.refresh_failed_since))}</div>` : c.expires_at ? esc(fmtTs(c.expires_at)) + (c.can_refresh ? " (auto-refresh)" : "") : "never"}</td><td class="small mono">${esc(c.scope || "")}</td><td><button class="btn small danger" data-disconnect="${esc(c.user_id)}"><i class="ph ph-link-break"></i> Disconnect</button></td></tr>`).join("")}
         </table></div>` : `<p class="muted small">No accounts linked yet.</p>`}
       <div class="card-actions">
         <button class="btn small solid" data-act="connect" ${p.oauth_ready ? "" : "disabled"}><i class="ph ph-user-circle-plus"></i> Connect account</button>
@@ -1611,7 +1742,7 @@ pages.gateway = async () => {
   const told = await api("GET", `/api/endpoints/${settingsKey}/instructions`).catch(() => ({ text: "", backends: [] }));
   const via = { url: ep.url, prefix: "", standalone: ep.standalone, label: ep.name, needsToken: es.require_token };
   const guides = clientGuides({ id: ep.id || "bizplay-gateway", name: ep.name, has_spec: true, kind: "openapi", tool_prefix: "" }, tools, via);
-  const key = guides[hashParam("c")] ? hashParam("c") : "claude-desktop";
+  const key = guides[hashParam("c")] ? hashParam("c") : (ep.url.startsWith("https://") ? "claude" : "claude-code");
 
   $("#page-title").textContent = ep.name;
   crumbs(ep.standalone ? { page: "servers", label: "MCP Servers" } : { page: "gateways", label: "MCP Gateways" }, { page: "gateway", label: ep.name });
@@ -1641,6 +1772,32 @@ pages.gateway = async () => {
         ${ep.editable ? `<button class="btn small" data-act="edit"><i class="ph ph-pencil-simple"></i> Edit backends</button><button class="btn small danger" data-act="delete"><i class="ph ph-trash"></i> Delete gateway</button>` : ""}
         ${ep.standalone ? `<button class="btn small danger" data-act="undeploy"><i class="ph ph-rocket"></i> Undeploy</button>` : ""}
       </div>` : ""}
+    </div>
+    <div id="connect">
+      <div class="section-head"><h2 class="section-title">${L("Connect an AI app", "AI 앱 연결하기")}</h2>${es.require_token ? chip("green", L("Sign-in required", "로그인 필요"), "key") : chip("amber", L("No sign-in", "로그인 없음"), "lock-open")}</div>
+      <div class="card connect">
+        <p class="connect-lead">${L("Add this address to your AI app as a connector. The app can then use the tools listed at the bottom of this page.", "이 주소를 AI 앱에 커넥터로 추가하세요. 그러면 앱이 이 페이지 아래에 있는 도구를 사용할 수 있습니다.")}</p>
+        <div class="connect-addr"><i class="ph ph-link"></i><span class="mono" id="c-addr">${esc(ep.url)}</span><button class="btn small solid" data-copy="c-addr"><i class="ph ph-copy"></i> Copy</button></div>
+        <p class="muted small" style="margin:0">${es.require_token
+          ? L("Each person signs in with their own account, so calls are recorded under their name and limited to what they may see.", "각자 자기 계정으로 로그인하므로 호출은 본인 이름으로 기록되고 볼 수 있는 범위로 제한됩니다.")
+          : L("No sign-in: anyone who has this address can use these tools, and every call is recorded as the demo user.", "로그인 없음: 이 주소를 아는 사람은 누구나 도구를 쓸 수 있고, 모든 호출은 데모 사용자로 기록됩니다.")}</p>
+        ${es.require_token
+          ? `<div class="ep-check"><span class="dot"></span><div>${L("This gateway asks callers to sign in, so this page cannot test it for you. Once connected, your AI app shows the tools you are allowed to use.", "이 게이트웨이는 로그인을 요구하므로 이 페이지에서 대신 테스트할 수 없습니다. 연결하면 AI 앱에 본인이 쓸 수 있는 도구가 표시됩니다.")}</div></div>`
+          : `<div class="ep-check" id="ep-check"></div>`}
+        <div class="ctabs" role="tablist">${Object.entries(guides).map(([k, v]) => `<button class="ctab" role="tab" data-c="${esc(k)}" aria-selected="${k === key}"><i class="ph ph-${esc(v.icon)}"></i>${esc(v.label)}</button>`).join("")}</div>
+        ${Object.entries(guides).map(([k, v]) => `<div class="cpanel ${k === key ? "" : "hidden"}" role="tabpanel" data-panel="${esc(k)}">
+          <p class="muted" style="max-width:76ch;margin:0">${v.lead}</p>
+          <div class="steps">${v.steps.map((st, i) => `<div class="step"><span class="step-n">${i + 1}</span><div class="step-b"><strong>${st.t}</strong>${st.b}</div></div>`).join("")}</div>
+        </div>`).join("")}
+        <details class="trouble"><summary><i class="ph ph-question"></i> ${L("No tools showing up in your AI app?", "AI 앱에 도구가 보이지 않나요?")}<i class="ph ph-caret-down caret"></i></summary>
+          <ul>
+            ${es.require_token ? "" : `<li>${L("Look at the status line under the address. If it is not green, the problem is on the gateway's side, not in your AI app.", "주소 아래의 상태 줄을 확인하세요. 초록색이 아니면 AI 앱이 아니라 게이트웨이 쪽 문제입니다.")}</li>`}
+            <li>${L("Compare the address in your AI app with the one above. It must match to the last character.", "AI 앱에 입력한 주소를 위 주소와 비교하세요. 마지막 글자까지 같아야 합니다.")}</li>
+            <li>${L("If tools or backends were changed here after you added the connector, remove the connector in your AI app and add it again.", "커넥터를 추가한 뒤 여기서 도구나 백엔드를 바꿨다면 AI 앱에서 커넥터를 제거하고 다시 추가하세요.")}</li>
+            <li>${L("A tool that shows up but fails when used is a backend problem: open that backend from the table below and use Test connection.", "도구는 보이는데 사용할 때 실패한다면 백엔드 문제입니다. 아래 표에서 해당 백엔드를 열어 연결 테스트를 실행하세요.")}</li>
+          </ul>
+        </details>
+      </div>
     </div>
     ${isAdmin() ? `<div>
       <div class="section-head"><h2 class="section-title">Gateway settings</h2>${es.access.mode === "everyone" ? chip("", "Open to every entitled caller", "users") : chip("lilac", `${es.access.mode}: ${(es.access[es.access.mode] || []).join(", ")}`, "users-three")}</div>
@@ -1674,21 +1831,6 @@ pages.gateway = async () => {
     </div>` : ""}
     ${isAdmin() ? gatewayValuesSection(es, told) : ""}
     <div>
-      <div class="section-head"><h2 class="section-title">How to connect</h2>${es.require_token ? chip("green", "Agent token required", "key") : chip("amber", "No token: every caller is the demo user", "warning")}</div>
-      <div class="card" style="margin-bottom:12px">
-        <dl class="kv"><dt>Endpoint</dt><dd>${esc(ep.url)}</dd><dt>Transport</dt><dd>streamable HTTP</dd><dt>Auth</dt><dd>${es.require_token ? "Authorization: Bearer &lt;agent token&gt;" : "none required on this endpoint"}</dd><dt>Tool names</dt><dd>${ep.prefixed ? "prefixed by backend id" : "as the backend defines them"}</dd></dl>
-        <p class="muted small" style="margin:0">Same endpoint for every client below. Open the one you use; <strong>Connect command</strong> at the top prints a ready-to-paste version with a token.</p>
-      </div>
-      <div class="guides">${Object.entries(guides).map(([k, v]) => `
-        <details class="guide" ${k === key ? "open" : ""} data-guide="${esc(k)}">
-          <summary><span class="guide-title"><i class="ph ph-${esc(v.icon)}"></i> ${esc(v.label)}</span>${v.ready ? chip("green", "Works today", "check") : chip("amber", "Needs hosting and OAuth", "warning")}<i class="ph ph-caret-down caret"></i></summary>
-          <div class="guide-body">
-            <p class="muted" style="max-width:76ch">${esc(v.lead)}</p>
-            <div class="steps">${v.steps.map((s, i) => `<div class="step"><span class="step-n">${i + 1}</span><div class="step-b"><strong>${esc(s.t)}</strong>${s.b}</div></div>`).join("")}</div>
-          </div>
-        </details>`).join("")}</div>
-    </div>
-    <div>
       <div class="section-head"><h2 class="section-title">Tools on this endpoint</h2><span class="muted small">policy is edited on each backend's page</span></div>
       <div class="table-card"><div class="table-wrap"><table><tr><th>Tool name the agent calls</th><th>Backend</th><th>Kind</th></tr>
       ${tools.length ? tools.slice(0, 60).map((t) => `<tr><td class="tool"><span class="mono">${esc(t.name)}</span>${t.description || t.summary ? `<div class="muted small">${esc(t.description || t.summary)}</div>` : ""}</td><td><a class="btn small link" href="#provider?p=${encodeURIComponent(t.backend_id)}">${esc(t.backend)}</a></td><td>${t.kind === "write" ? chip("amber", "write", "pencil-simple") : chip("lilac", "read", "eye")}${t.confirm ? ` ${chip("", "confirm first")}` : ""}</td></tr>`).join("")
@@ -1697,7 +1839,13 @@ pages.gateway = async () => {
       ${tools.length > 60 ? `<p class="muted small" style="margin-top:8px">${tools.length - 60} more.</p>` : ""}
     </div>`;
 
-  $("#es-mode").onchange = (e) => {
+  $("#page").querySelectorAll(".ctab").forEach((tab) => tab.onclick = () => {
+    $("#page").querySelectorAll(".ctab").forEach((x) => x.setAttribute("aria-selected", String(x === tab)));
+    $("#page").querySelectorAll(".cpanel").forEach((x) => x.classList.toggle("hidden", x.dataset.panel !== tab.dataset.c));
+  });
+  $("#page").querySelectorAll("[data-token-command]").forEach((x) => x.onclick = () => commandDialog({ id: ep.id || "bizplay-gateway", name: ep.name }, via));
+  if (!es.require_token) showEndpointCheck(ep, tools);  // not awaited: the page is usable while it runs
+  if ($("#es-mode")) $("#es-mode").onchange = (e) => {
     $("#es-groups-row").classList.toggle("hidden", e.target.value !== "groups");
     $("#es-companies-row").classList.toggle("hidden", e.target.value !== "companies");
   };

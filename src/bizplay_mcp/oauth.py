@@ -235,6 +235,11 @@ async def access_token_for(state: dict, provider: dict, user_id: str, leeway: fl
                     # The auth server no longer accepts this link: only a new sign-in repairs it.
                     latest["refresh_error"] = str(exc)[:200]
                     policy_store.save(fresh)
+                elif latest.get("refresh_failed") != str(exc)[:200]:
+                    # Not the link's fault (auth server down or unreachable): the link stays usable,
+                    # and the portal shows why it is not being renewed and since when.
+                    latest.update(refresh_failed=str(exc)[:200], refresh_failed_since=latest.get("refresh_failed_since") or time.time())
+                    policy_store.save(fresh)
                 raise
             fresh = policy_store.load()  # the request took a while; write into what is stored now
             latest = _store(fresh, pid, user_id, doc, previous=latest)
@@ -326,14 +331,26 @@ async def listing_token(state: dict, provider: dict) -> str | None:
     after a restart or an idle hour every stored access token may have expired,
     and only a refresh gets the list back. Errors from the auth server are
     swallowed here: the caller treats "no token" as "no tools for now".
+
+    A link the auth server has refused is not tried again, and when the auth server
+    cannot be reached for one account the others are not tried: each try would wait
+    out the same timeout.
     """
+    token = any_token(state, provider["id"])
+    if token:
+        return token
     for user_id, per_user in list(state.get("user_connections", {}).items()):
-        if provider["id"] not in per_user:
+        record = per_user.get(provider["id"])
+        if not record or record.get("refresh_error"):
             continue
         try:
             token = await access_token_for(state, provider, user_id)
-        except (OAuthError, httpx.HTTPError):
+        except OAuthError as exc:
+            if isinstance(exc.__cause__, httpx.HTTPError):
+                return None
             continue
+        except httpx.HTTPError:
+            return None
         if token:
             return token
     return None
@@ -362,5 +379,6 @@ def public_connections(state: dict, provider_id: str) -> list[dict]:
                         "refreshed_at": record.get("refreshed_at"), "scope": record.get("scope", ""),
                         "kind": record.get("type", "oauth"), "username": record.get("username"),
                         "can_refresh": bool(record.get("refresh_token")) or record.get("type") == "login",
-                        "refresh_error": record.get("refresh_error", "")})
+                        "refresh_error": record.get("refresh_error", ""),
+                        "refresh_failed": record.get("refresh_failed", ""), "refresh_failed_since": record.get("refresh_failed_since")})
     return sorted(out, key=lambda x: x["user_id"])

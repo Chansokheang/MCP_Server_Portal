@@ -34,6 +34,8 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
+import time
 from collections.abc import Sequence
 from typing import Any, Callable
 
@@ -43,7 +45,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.server.providers.openapi import OpenAPIProvider
-from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider
+from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider, _CacheEntry
 from fastmcp.tools import Tool
 from fastmcp.tools.base import ToolResult
 from mcp.types import ToolAnnotations
@@ -99,33 +101,94 @@ class UpstreamProxyClient(ProxyClient):
 
 
 class ResilientProxyProvider(ProxyProvider):
-    """A proxied MCP server that cannot be reached lists no tools instead of failing the whole gateway.
+    """A proxied MCP server that is slow or cannot be reached never holds up the gateway's tool list.
 
-    A backend in OAuth mode refuses anonymous callers; until someone links an
-    account there is no token to list its tools with. `prepare` fetches (and
-    refreshes) such a token right before a listing, so an expired one after a
-    restart or an idle hour does not make the backend's tools vanish. A failed
-    listing is not cached: the next request tries again.
+    Every `tools/list` on the gateway asks every mounted backend. One that hangs (an auth
+    server that does not answer, a host that drops packets) used to make every endpoint wait
+    for it, and an AI app gives up on a listing long before a connect timeout does. So:
+
+      * an endpoint that does not serve this backend does not ask it at all;
+      * a listing waits `LIST_BUDGET` seconds for the backend and then answers with the tools
+        it listed last time; the real listing carries on in the background, shared by every
+        request that arrives meanwhile, and is never cancelled half way (it may be refreshing
+        a linked account, and a refresh token is good for one use);
+      * after a failure the backend is left alone for `RETRY_AFTER` seconds.
+
+    A backend in OAuth mode refuses anonymous callers; `prepare` fetches (and refreshes) some
+    linked user's token right before a listing, so an expired one after a restart or an idle
+    hour does not make the backend's tools vanish.
     """
 
-    def __init__(self, client_factory, *, prepare=None, cache_ttl: float | None = None) -> None:
-        super().__init__(client_factory, cache_ttl=cache_ttl)
-        self._prepare = prepare
+    LIST_BUDGET = float(os.environ.get("BIZPLAY_LIST_TIMEOUT", "8"))
+    RETRY_AFTER = float(os.environ.get("BIZPLAY_LIST_RETRY_AFTER", "60"))
 
-    async def _list_tools(self) -> Sequence[Any]:
+    def __init__(self, client_factory, *, provider_id: str = "", prepare=None, cache_ttl: float | None = None) -> None:
+        super().__init__(client_factory, cache_ttl=cache_ttl)
+        self._provider_id = provider_id
+        self._prepare = prepare
+        self._known: list[Any] = []          # the last listing the backend answered
+        self._listing: asyncio.Task | None = None
+        self._listing_since = 0.0
+        self._retry_at = 0.0
+
+    def _served_here(self) -> bool:
+        only, scope = standalone_provider(), gateway_scope()
+        if not self._provider_id:
+            return True
+        return (only is None or only == self._provider_id) and (scope is None or self._provider_id in scope)
+
+    def _last_known(self) -> Sequence[Any]:
+        # FastMCP looks a tool up in this cache right after a listing; it must exist, and stay stale.
+        if self._tools_cache is None:
+            self._tools_cache = _CacheEntry(list(self._known), float("-inf"))
+        return list(self._known)
+
+    async def _ask_backend(self) -> bool:
+        """One real listing, with a token to list with. True when the backend answered."""
         reset = None
         try:
-            # A user's call in flight already carries their token; only a bare listing needs one.
-            if self._prepare and oauth.upstream_token.get() is None:
+            if self._prepare:
                 token = await self._prepare()
                 if token:
                     reset = oauth.upstream_token.set(token)
-            return await super()._list_tools()
+            self._known = list(await super()._list_tools())
+            return True
         except Exception:  # noqa: BLE001 - connection, auth, or protocol failure: same outcome
-            return []
+            return False
         finally:
             if reset is not None:
                 oauth.upstream_token.reset(reset)
+
+    def _settled(self, task: asyncio.Task) -> None:
+        if self._listing is task:
+            self._listing = None
+        if task.cancelled() or task.exception() is not None or not task.result():
+            self._retry_at = time.monotonic() + self.RETRY_AFTER
+
+    async def _list_tools(self) -> Sequence[Any]:
+        if not self._served_here():
+            return self._last_known()
+        if oauth.upstream_token.get() is not None:
+            # A user's call in flight: it carries their own token, and what it needs is the tool it names.
+            if self._known:
+                return self._last_known()
+            try:
+                self._known = list(await super()._list_tools())
+                return list(self._known)
+            except Exception:  # noqa: BLE001
+                return self._last_known()
+        now = time.monotonic()
+        if self._listing is None:
+            if now < self._retry_at:
+                return self._last_known()
+            self._listing = asyncio.create_task(self._ask_backend())
+            self._listing.add_done_callback(self._settled)
+            self._listing_since = now
+        task = self._listing
+        left = self.LIST_BUDGET - (now - self._listing_since)
+        if left > 0:
+            await asyncio.wait({task}, timeout=left)
+        return self._last_known()
 
 
 def _parsed_text(result: ToolResult) -> Any:
@@ -536,7 +599,8 @@ class ProviderRegistry:
                 return await oauth.listing_token(fresh, current)
 
             self.gateway.add_provider(
-                ResilientProxyProvider(factory, prepare=prepare if provider.get("auth_mode") in ("oauth", "login") else None), namespace=ns)
+                ResilientProxyProvider(factory, provider_id=pid,
+                                       prepare=prepare if provider.get("auth_mode") in ("oauth", "login") else None), namespace=ns)
         else:
             # Older registrations stored raw operationIds; serve what FastMCP names.
             if specs.reconcile_tool_names(provider):
